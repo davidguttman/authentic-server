@@ -18,7 +18,7 @@ function Tokens (opts) {
 
   this.publicKey = opts.publicKey.toString()
   this.privateKey = opts.privateKey.toString()
-  this.expiresIn = opts.expiresIn ?? '1h'
+  this.expiresIn = opts.expiresIn ?? '30d'
 
   // Fail at boot, not after consuming a user's one-time credential. The
   // configuration probe has neither an identity nor a session audience.

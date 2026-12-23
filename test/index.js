@@ -215,7 +215,7 @@ tape('Auth: Confirm: should confirm user', t => {
       Tokens.decode(data.data.authToken, origin, (err, payload) => {
         t.equal(payload.aud, origin, 'exact application audience')
         t.equal(payload.authMethod, 'confirm', 'signed login method')
-        t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
+        t.equal(payload.exp - payload.iat, 30 * 24 * 60 * 60, '30 day lifetime')
         t.ifError(err, 'should not error')
 
         t.equal(
@@ -290,7 +290,7 @@ tape('Auth: Login: should login', t => {
     Tokens.decode(data.data.authToken, origin, (err, payload) => {
       t.equal(payload.aud, origin, 'exact application audience')
       t.equal(payload.authMethod, 'password', 'signed login method')
-      t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
+      t.equal(payload.exp - payload.iat, 30 * 24 * 60 * 60, '30 day lifetime')
       t.ifError(err, 'should not error')
 
       t.equal(payload.email, 'david@scalehaus.io', 'payload should have email')
@@ -455,7 +455,7 @@ tape('Auth: Change Password: should change password and login', t => {
       Tokens.decode(data.data.authToken, origin, (err, payload) => {
         t.equal(payload.aud, origin, 'exact application audience')
         t.equal(payload.authMethod, 'change-password', 'signed login method')
-        t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
+        t.equal(payload.exp - payload.iat, 30 * 24 * 60 * 60, '30 day lifetime')
         t.ifError(err, 'should not error')
 
         t.equal(
@@ -531,7 +531,7 @@ tape(
         Tokens.decode(loginData.data.authToken, origin, (err, payload) => {
           t.equal(payload.aud, origin, 'exact application audience')
           t.equal(payload.authMethod, 'magic', 'signed login method')
-          t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
+          t.equal(payload.exp - payload.iat, 30 * 24 * 60 * 60, '30 day lifetime')
           t.ifError(err, 'should not error')
 
           t.equal(
@@ -571,7 +571,7 @@ tape(
             Tokens.decode(passwordLoginData.data.authToken, origin, (err, payload) => {
               t.equal(payload.aud, origin, 'exact application audience')
               t.equal(payload.authMethod, 'password', 'signed login method')
-              t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
+              t.equal(payload.exp - payload.iat, 30 * 24 * 60 * 60, '30 day lifetime')
               t.ifError(
                 err,
                 'should not error on decoding authToken from password login'
@@ -633,7 +633,7 @@ tape(
         Tokens.decode(loginData.data.authToken, origin, (err, payload) => {
           t.equal(payload.aud, origin, 'exact application audience')
           t.equal(payload.authMethod, 'magic', 'signed login method')
-          t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
+          t.equal(payload.exp - payload.iat, 30 * 24 * 60 * 60, '30 day lifetime')
           t.ifError(err, 'should not error')
 
           t.equal(
