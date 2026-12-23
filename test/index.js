@@ -1,8 +1,8 @@
 const fs = require('fs')
-const http = require('http')
+const { Readable } = require('node:stream')
 const path = require('path')
 const tape = require('tape')
-const servertest = require('dg-servertest')
+const origin = 'https://example.com'
 const { MemoryLevel } = require('memory-level')
 
 const Authentic = require('../')
@@ -47,13 +47,13 @@ tape('Auth: should reject malformed Google callback state', t => {
   const url = '/auth/google/callback?code=test&state=%7Bbad'
   const opts = { method: 'GET' }
 
-  servertest(createServer(googleAuth), url, opts, (err, res) => {
+  request(googleAuth, url, opts, (err, res) => {
     t.ifError(err, 'should not crash the server')
     t.equal(res.statusCode, 400, 'should return a client error')
 
     const data = JSON.parse(res.body)
     t.equal(data.success, false, 'should not succeed')
-    t.equal(data.error, 'state must be valid JSON', 'should explain error')
+    t.equal(data.error, 'Invalid Google state', 'should explain error')
 
     t.end()
   })
@@ -66,7 +66,7 @@ tape('Auth: should reject Google callback without a code', t => {
   const url = `/auth/google/callback?state=${state}`
   const opts = { method: 'GET' }
 
-  servertest(createServer(googleAuth), url, opts, (err, res) => {
+  request(googleAuth, url, opts, (err, res) => {
     t.ifError(err, 'should not crash the server')
     t.equal(res.statusCode, 400, 'should return a client error')
 
@@ -82,7 +82,7 @@ tape('Auth: should get public-key', t => {
   const url = '/auth/public-key'
   const opts = { method: 'GET' }
 
-  servertest(createServer(auth), url, opts, (err, res) => {
+  request(auth, url, opts, (err, res) => {
     t.ifError(err, 'should not error')
     const data = JSON.parse(res.body)
 
@@ -97,7 +97,7 @@ tape('Auth: Signup: should be able to sign up', t => {
   const postData = {
     email: 'david@scalehaus.io',
     password: 'swordfish',
-    confirmUrl: 'http://example.com/confirm'
+    confirmUrl: 'https://example.com/confirm'
   }
 
   post('/auth/signup', postData, (err, res) => {
@@ -128,7 +128,6 @@ tape('Auth: Login: should fail without confirm', t => {
     t.equal(res.statusCode, 401)
 
     const data = JSON.parse(res.body)
-    console.log('data', data)
     t.equal(data.success, false, 'should not succeed')
     t.equal(data.error, 'User Not Confirmed', 'should have error')
 
@@ -140,7 +139,7 @@ tape('Auth: Signup: sendEmail should get email options', t => {
   const postData = {
     email: 'email@scalehaus.io',
     password: 'swordfish',
-    confirmUrl: 'http://example.com/confirm',
+    confirmUrl: 'https://example.com/confirm',
     from: 'from@somewhere.com',
     subject: 'Client Defined Subject',
     html: '<h1>Welcome</h1><p><a href="{{confirmUrl}}">Confirm</a></p>'
@@ -163,7 +162,7 @@ tape('Auth: Signup: should error for existing user', t => {
   const postData = {
     email: 'david@scalehaus.io',
     password: 'swordfish',
-    confirmUrl: 'http://example.com/confirm'
+    confirmUrl: 'https://example.com/confirm'
   }
 
   post('/auth/signup', postData, (err, res) => {
@@ -213,7 +212,10 @@ tape('Auth: Confirm: should confirm user', t => {
       t.equal(data.success, true, 'should succeed')
       t.equal(data.message, 'User confirmed.', 'should have message')
 
-      Tokens.decode(data.data.authToken, (err, payload) => {
+      Tokens.decode(data.data.authToken, origin, (err, payload) => {
+        t.equal(payload.aud, origin, 'exact application audience')
+        t.equal(payload.authMethod, 'confirm', 'signed login method')
+        t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
         t.ifError(err, 'should not error')
 
         t.equal(
@@ -242,7 +244,7 @@ tape('Auth: Login: should error for unknown user', t => {
 
     const data = JSON.parse(res.body)
     t.equal(data.success, false, 'should not succeed')
-    t.equal(data.error, 'User Not Found', 'should have error message')
+    t.equal(data.error, 'Invalid credentials', 'should have error message')
 
     t.end()
   })
@@ -261,7 +263,7 @@ tape('Auth: Login: should error for wrong pass', t => {
 
     const data = JSON.parse(res.body)
     t.equal(data.success, false, 'should not succeed')
-    t.equal(data.error, 'Password Mismatch', 'should have error message')
+    t.equal(data.error, 'Invalid credentials', 'should have error message')
 
     t.end()
   })
@@ -270,7 +272,10 @@ tape('Auth: Login: should error for wrong pass', t => {
 tape('Auth: Login: should login', t => {
   const postData = {
     email: 'david@scalehaus.io',
-    password: 'swordfish'
+    password: 'swordfish',
+    aud: 'https://other.example',
+    audience: 'https://other.example',
+    authMethod: 'google'
   }
 
   post('/auth/login', postData, (err, res) => {
@@ -282,7 +287,10 @@ tape('Auth: Login: should login', t => {
     t.equal(data.success, true, 'should succeed', 'should succeed')
     t.equal(data.message, 'Login successful.', 'should have message')
 
-    Tokens.decode(data.data.authToken, (err, payload) => {
+    Tokens.decode(data.data.authToken, origin, (err, payload) => {
+      t.equal(payload.aud, origin, 'exact application audience')
+      t.equal(payload.authMethod, 'password', 'signed login method')
+      t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
       t.ifError(err, 'should not error')
 
       t.equal(payload.email, 'david@scalehaus.io', 'payload should have email')
@@ -296,7 +304,7 @@ tape('Auth: Login: should login', t => {
 tape('Auth: Change Password Request', t => {
   const postData = {
     email: 'david@scalehaus.io',
-    changeUrl: 'http://example.com/change'
+    changeUrl: 'https://example.com/change'
   }
 
   post('/auth/change-password-request', postData, (err, res) => {
@@ -326,7 +334,7 @@ tape('Auth: Change Password Request', t => {
 tape('Auth: Change Password Request should fix case', t => {
   const postData = {
     email: 'TitleCase24@scalehaus.io',
-    changeUrl: 'http://example.com/change'
+    changeUrl: 'https://example.com/change'
   }
 
   post('/auth/change-password-request', postData, (err, res) => {
@@ -356,7 +364,7 @@ tape('Auth: Change Password Request should fix case', t => {
 tape('Auth: Change Password Request: will create confirmed user', t => {
   const postData = {
     email: 'unknownuser@scalehaus.io',
-    changeUrl: 'http://example.com/change'
+    changeUrl: 'https://example.com/change'
   }
 
   post('/auth/change-password-request', postData, (err, res) => {
@@ -386,7 +394,7 @@ tape('Auth: Change Password Request: will create confirmed user', t => {
 tape('Auth: Change Password Request: sendEmail should get email options', t => {
   const postData = {
     email: 'email@scalehaus.io',
-    changeUrl: 'http://example.com/change',
+    changeUrl: 'https://example.com/change',
     from: 'from@somewhere.com',
     subject: 'Change PW Subject',
     html: '<h1>Change PW</h1><p><a href="{{changeUrl}}">Change</a></p>'
@@ -444,7 +452,10 @@ tape('Auth: Change Password: should change password and login', t => {
       t.equal(data.success, true, 'should succeed')
       t.equal(data.message, 'Password changed.', 'should have message')
 
-      Tokens.decode(data.data.authToken, (err, payload) => {
+      Tokens.decode(data.data.authToken, origin, (err, payload) => {
+        t.equal(payload.aud, origin, 'exact application audience')
+        t.equal(payload.authMethod, 'change-password', 'signed login method')
+        t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
         t.ifError(err, 'should not error')
 
         t.equal(
@@ -486,7 +497,7 @@ tape(
   t => {
     const postData = {
       email: 'david@scalehaus.io',
-      magicUrl: 'http://example.com/magic-login'
+      magicUrl: 'https://example.com/magic-login'
     }
 
     post('/auth/magic-request', postData, (err, res) => {
@@ -517,7 +528,10 @@ tape(
         t.equal(loginData.success, true, 'Magic login should succeed')
         t.ok(loginData.data.authToken, 'should have authToken')
 
-        Tokens.decode(loginData.data.authToken, (err, payload) => {
+        Tokens.decode(loginData.data.authToken, origin, (err, payload) => {
+          t.equal(payload.aud, origin, 'exact application audience')
+          t.equal(payload.authMethod, 'magic', 'signed login method')
+          t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
           t.ifError(err, 'should not error')
 
           t.equal(
@@ -554,7 +568,10 @@ tape(
               'should have authToken on password login'
             )
 
-            Tokens.decode(passwordLoginData.data.authToken, (err, payload) => {
+            Tokens.decode(passwordLoginData.data.authToken, origin, (err, payload) => {
+              t.equal(payload.aud, origin, 'exact application audience')
+              t.equal(payload.authMethod, 'password', 'signed login method')
+              t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
               t.ifError(
                 err,
                 'should not error on decoding authToken from password login'
@@ -582,7 +599,7 @@ tape(
   t => {
     const postData = {
       email: 'unknown@scalehaus.io',
-      magicUrl: 'http://example.com/magic-login'
+      magicUrl: 'https://example.com/magic-login'
     }
 
     post('/auth/magic-request', postData, (err, res) => {
@@ -613,7 +630,10 @@ tape(
         t.equal(loginData.success, true, 'should succeed')
         t.ok(loginData.data.authToken, 'should have authToken')
 
-        Tokens.decode(loginData.data.authToken, (err, payload) => {
+        Tokens.decode(loginData.data.authToken, origin, (err, payload) => {
+          t.equal(payload.aud, origin, 'exact application audience')
+          t.equal(payload.authMethod, 'magic', 'signed login method')
+          t.equal(payload.exp - payload.iat, 3600, 'one hour lifetime')
           t.ifError(err, 'should not error')
 
           t.equal(
@@ -659,7 +679,7 @@ tape('Auth: Password Change Tracking', t => {
   const userData = {
     email: 'pwchange@example.com',
     password: 'initialPassword',
-    confirmUrl: 'http://example.com/confirm'
+    confirmUrl: 'https://example.com/confirm'
   }
   post('/auth/signup', userData, (err, res) => {
     t.error(err, 'No error on signup')
@@ -689,7 +709,7 @@ tape('Auth: Password Change Tracking', t => {
           // Step 5: Request a password change
           const changeRequestData = {
             email: userData.email,
-            changeUrl: 'http://example.com/change-password'
+            changeUrl: 'https://example.com/change-password'
           }
           post('/auth/change-password-request', changeRequestData, (err, res) => {
             t.error(err, 'No error on change password request')
@@ -728,19 +748,71 @@ tape('Auth: Password Change Tracking', t => {
 })
 
 function post (url, data, cb) {
-  const opts = {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' }
+  request(auth, url, { method: 'POST', headers: { origin } }, cb, data)
+}
+
+function get (url, cb) {
+  request(auth, url, { method: 'GET' }, cb)
+}
+
+// Exercise the actual router and body parser without a network listener.
+function request (handler, url, opts, cb, data) {
+  const req = Readable.from(data ? [Buffer.from(JSON.stringify(data))] : [])
+  req.url = url
+  req.method = opts.method
+  req.headers = { 'content-type': 'application/json', ...opts.headers }
+  const res = {
+    statusCode: 200,
+    setHeader () {},
+    writeHead (status) { this.statusCode = status },
+    end (body) { cb(null, { statusCode: this.statusCode, body }) }
   }
-
-  servertest(createServer(auth), url, opts, cb).end(JSON.stringify(data))
+  handler(req, res)
 }
 
-function get (url, callback) {
-  const opts = { method: 'GET' }
-  servertest(createServer(auth), url, opts, callback)
-}
+tape('Auth: untrusted or missing application origins fail before login', t => {
+  const invalid = [undefined, 'null', 'http://example.com', 'https://example.com/', 'https://x@example.com', ['https://example.com']]
+  t.plan(invalid.length)
+  for (const origin of invalid) {
+    request(auth, '/auth/login', { method: 'POST', headers: { origin } }, (err, res) => {
+      if (err) return t.fail(err.message)
+      t.equal(res.statusCode, 400, 'must have one HTTPS origin')
+    }, { email: 'nobody@example.com', audience: 'https://example.com' })
+  }
+})
 
-function createServer (auth) {
-  return http.createServer(auth)
-}
+tape('Auth: link delivery and redemption stay on the issuing origin', async t => {
+  const email = 'links@example.com'
+  const password = 'new-password'
+  const other = 'https://example.com:8443'
+  function send (path, origin, data) {
+    return new Promise((resolve, reject) => {
+      request(auth, '/auth/' + path, { method: 'POST', headers: { origin } }, (err, res) => {
+        if (err) return reject(err)
+        resolve(res.statusCode)
+      }, { email, password, ...data })
+    })
+  }
+  for (const [start, finish, url, token, status] of [
+    ['signup', 'confirm', 'confirmUrl', 'confirmToken', 201],
+    ['magic-request', 'magic-login', 'magicUrl', 'magicToken', 200],
+    ['change-password-request', 'change-password', 'changeUrl', 'changeToken', 200]
+  ]) {
+    t.equal(await send(start, origin, { [url]: other + '/callback' }), 400, 'wrong link origin')
+    t.equal(await send(start, origin, { [url]: origin + '/cb?x=1#attempt' }), status, start)
+    const link = new URL(lastEmail[url])
+    t.equal(link.searchParams.get(token), lastEmail[token], 'link includes token')
+    t.equal(link.hash, '#attempt', 'preserves fragment')
+    const data = { [token]: lastEmail[token] }
+    t.equal(await send(finish, other, data), 401, 'wrong audience rejected')
+    t.equal(await send(finish, origin, data), finish === 'confirm' ? 202 : 200, 'correct audience')
+  }
+  t.end()
+})
+
+tape('Auth: reject unusable session configuration before serving requests', t => {
+  const options = { publicKey, privateKey, dbUsers: db, sendEmail: () => {} }
+  t.throws(() => Authentic({ ...options, privateKey: 'not a PEM key' }), /signing configuration/)
+  t.throws(() => Authentic({ ...options, expiresIn: 'invalid' }), /signing configuration/)
+  t.end()
+})

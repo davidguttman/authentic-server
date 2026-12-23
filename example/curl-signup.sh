@@ -1,5 +1,5 @@
-curl 'http://localhost:1337/auth/signup' -X POST -d '{
+curl 'https://auth.scalehaus.io/auth/signup' -X POST -d '{
     "email": "chet@scalehaus.io",
     "password": "notswordfish",
-    "confirmUrl": "http://admin.scalehaus.io/#/confirm"
-}' -H 'Content-Type: application/json'
+    "confirmUrl": "https://admin.scalehaus.io/#/confirm"
+}' -H 'Origin: https://admin.scalehaus.io' -H 'Content-Type: application/json'

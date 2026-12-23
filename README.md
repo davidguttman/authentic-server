@@ -86,7 +86,7 @@ const server = http.createServer(auth)
   * a string location of where to open (or create if it doesn't exist) a [levelDB](https://github.com/level/level) on disk
   * a `levelDB` compatible db instance (e.g. supports the [abstract-level]
   * a custom object with `put` and `iterator` functions that behave like `abstract-level` (not recommended)
-* `privateKey`: RSA private key in PEM format. Can be created with the command: `openssl genrsa 4096 > rsa-private.pem`
+* `privateKey`: RSA private key in PEM format (at least 2048 bits). Matching keys and token lifetime are checked at startup. Can be created with the command: `openssl genrsa 4096 > rsa-private.pem`
 * `publicKey`: RSA public key in PEM format. Can be created with the command: `openssl rsa -in rsa-private.pem -pubout > rsa-public.pem`
 * `sendEmail(emailOpts, done)`: please provide function that sends email how you'd like. Use the provided `emailOpts` to craft an email, send it, and call `done(err)` when finished.
   * Here's an [example using Mandrill/powerdrill](https://github.com/davidguttman/authentic-server/blob/master/example/send-email-mandrill.js), but [nodemailer](https://github.com/andris9/Nodemailer) or anything else would work great too.
@@ -117,7 +117,50 @@ OR
 Optional:
 
 * `prefix`: defaults to `/auth`. This is the path prefix for all `authentic-server` API endpoints. For example if you set prefix to `/awesome`, the endpoints will be `/awesome/signup`, `/awesome/login`, `/awesome/confirm`, etc...
-* `expiresIn`: defaults to `"30d"`. This is how long it takes before the token expires. Expressed in seconds or a string describing a time span [rauchg/ms](https://github.com/rauchg/ms.js). Eg: `60`, `"2 days"`, `"10h"`, `"7d"`
+* `expiresIn`: defaults to `"1h"`. This is how long it takes before the token expires. Expressed in seconds or a string describing a time span [rauchg/ms](https://github.com/rauchg/ms.js). Eg: `60`, `"2 days"`, `"10h"`, `"7d"`
+
+## Application isolation and migration
+
+Any HTTPS application can integrate without registering its domain. An application
+is one **origin** (scheme, hostname and non-default port), not a path. Give
+mutually untrusted apps separate origins. Keep callback pages free of open
+redirects, URL logging, third-party scripts and analytics. Scrub the JWT from
+the address bar immediately and never send it to unrelated services.
+
+Sessions are RS256 JWTs with `email`, `iat`, `exp`, a single string `aud` and
+`authMethod`. For Google, the audience comes only from the actual final redirect
+URL. For POSTs it is the browser's canonical HTTPS `Origin` header; non-browser
+clients must also send it. No request field can choose a separate audience
+or the sign-in method. Confirmation, password reset and magic links must use
+that origin, and the code must be redeemed on the same origin. Only the latest
+requested origin per account and link type is retained.
+
+**Breaking change.** Deploy the issuer before enforcing the new claims.
+Update each API (including non-JavaScript ones) to check the signature, expiry
+and exact single-string audience against trusted configuration, not request
+headers. For example, using the audience-aware version of authentic-service:
+
+```js
+const verify = require('authentic-service')({
+  server: 'https://auth.scalehaus.io',
+  audience: 'https://admin.scalehaus.io',
+  authMethod: 'google', // require a verified Google sign-in for this dashboard
+  checkExpiredList: true // when the issuer provides /auth/expired
+})
+```
+
+An API that ignores `aud` remains exposed to other apps' tokens. A verifier
+that rejects unfamiliar claims may need a coordinated upgrade. Restart pending
+Google sign-ins, sign in again for new sessions and request fresh email links.
+Unconfirmed users with pre-upgrade links can request password reset or magic
+login instead of signing up again. Old sessions are not globally revoked.
+
+The other signed methods are `password`, `confirm`, `change-password` and
+`magic`. An Origin header labels a session, not proof that a client controls a
+domain. A non-browser client can set it. Passwords and account recovery are
+still shared: a site that collects the actual password can use it elsewhere.
+For Google-only access require the signed Google method as well as the audience.
+Continue to enforce your own user grants.
 
 ## Server API ##
 
@@ -285,7 +328,7 @@ This endpoint will check if the `magicToken` is correct, and if it is it will re
 
 ### GET `/auth/public-key`
 
-Responds with the server's public key. This is what allows your other services to decrypt the `authToken` and know who the user is and that the data was encrypted by this server.
+Responds with the server's public key for verifying the JWT signature. Token contents are not encrypted.
 
 ```
 {
@@ -298,7 +341,15 @@ Responds with the server's public key. This is what allows your other services t
 
 ### GET `/auth/google?redirectUrl=&redirectParam=jwt`
 
-Redirects to the Google sign in screen. Requires `googleClientId`, `googleSecret`, and `googleRedirectUrl` to be set.
+Redirects to the Google sign in screen. Requires `googleClientId`, `googleClientSecret`, and `googleRedirectUrl` to be set.
+
+Use a top-level navigation or popup over HTTPS. The flow uses PKCE, a random
+state and a signed, five-minute, host-only Secure/HttpOnly SameSite=Lax cookie.
+Starting a second login in the same browser replaces the first. Only a verified
+Google ID token for the configured client with a verified email can issue a
+session. The callback keeps existing query parameters and the fragment.
+`redirectParam` defaults to `jwt`: use a letter followed by up to 63 letters,
+digits, underscores or hyphens. The URL must not already contain that parameter.
 
 Accepts a redirectUrl query parameter. This is *not* the same thing as the `googleRedirectUrl` which is not dynamic and must be whitelisted in your Google Console config. This query parameter is where `authentic-server` will redirect the user after all the Google auth is finished and creates an *authentic* JWT. `authentic-server` will redirect the user back to this url and append the JWT for use in the client application.
 

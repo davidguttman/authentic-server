@@ -1,7 +1,5 @@
 const jsonBody = require('body/json')
-const URL = require('@dguttman/node-url')
-const jwt = require('jsonwebtoken')
-const { OAuth2Client } = require('google-auth-library')
+const Google = require('./google')
 
 const Tokens = require('./tokens')
 const Users = require('./users')
@@ -46,13 +44,7 @@ function API (opts) {
   const { googleClientId, googleClientSecret, googleRedirectUrl } = opts
   const shouldGoogle = googleClientId && googleClientSecret && googleRedirectUrl
 
-  if (shouldGoogle) {
-    this.googleClient = new OAuth2Client(
-      googleClientId,
-      googleClientSecret,
-      googleRedirectUrl
-    )
-  }
+  if (shouldGoogle) this.google = Google(opts, this.Tokens)
 }
 
 function publicKey (req, res, opts, cb) {
@@ -67,30 +59,22 @@ function publicKey (req, res, opts, cb) {
 }
 
 function signup (req, res, opts, cb) {
-  parseBody(req, res, (err, userData) => {
+  parseBody(req, res, (err, userData, audience) => {
     if (err) return cb(err)
 
     const { email, password: pass, confirmUrl } = userData
 
-    this.Users.createUser(email, pass, (err, user) => {
+    this.Users.createUser(email, pass, audience, (err, user) => {
       if (err) {
         err.statusCode = clientErrors[err.message] || 500
         return cb(err)
-      }
-
-      let formattedConfirmUrl = confirmUrl
-      if (confirmUrl) {
-        const urlObj = URL.parse(confirmUrl, true)
-        urlObj.query.confirmToken = user.data.confirmToken
-        urlObj.query.email = email
-        formattedConfirmUrl = URL.format(urlObj)
       }
 
       const emailOpts = {
         ...userData,
         type: 'signup',
         email,
-        confirmUrl: formattedConfirmUrl,
+        confirmUrl: emailLink(confirmUrl, email, 'confirmToken', user.data.confirmToken),
         confirmToken: user.data.confirmToken
       }
       delete emailOpts.password
@@ -115,18 +99,18 @@ function signup (req, res, opts, cb) {
 }
 
 function confirm (req, res, opts, cb) {
-  parseBody(req, res, (err, userData) => {
+  parseBody(req, res, (err, userData, audience) => {
     if (err) return cb(err)
 
     const { email, confirmToken } = userData
 
-    this.Users.confirmUser(email, confirmToken, err => {
+    this.Users.confirmUser(email, confirmToken, audience, err => {
       if (err) {
         err.statusCode = clientErrors[err.message] || 500
         return cb(err)
       }
 
-      const token = this.Tokens.encode(email)
+      const token = this.Tokens.encode(email, audience, 'confirm')
       res.writeHead(202, { 'Content-Type': 'application/json' })
       res.end(
         JSON.stringify({
@@ -142,16 +126,16 @@ function confirm (req, res, opts, cb) {
 }
 
 function login (req, res, opts, cb) {
-  parseBody(req, res, (err, userData) => {
+  parseBody(req, res, (err, userData, audience) => {
     if (err) return cb(err)
 
     const { email, password: pass } = userData
 
     this.Users.checkPassword(email, pass, (err, user) => {
-      if (err) {
-        err.statusCode = clientErrors[err.message] || 500
-        return cb(err)
+      if (err && ['Password Mismatch', 'User Not Found'].includes(err.message)) {
+        return cb(Object.assign(new Error('Invalid credentials'), { statusCode: 401 }))
       }
+      if (err) return cb(err)
 
       const isConfirmed = (user.data || {}).emailConfirmed
       if (!isConfirmed) {
@@ -160,7 +144,7 @@ function login (req, res, opts, cb) {
         return cb(err)
       }
 
-      const token = this.Tokens.encode(email)
+      const token = this.Tokens.encode(email, audience, 'password')
       res.writeHead(202, { 'Content-Type': 'application/json' })
       res.end(
         JSON.stringify({
@@ -176,27 +160,19 @@ function login (req, res, opts, cb) {
 }
 
 function changePasswordRequest (req, res, opts, cb) {
-  parseBody(req, res, (err, userData) => {
+  parseBody(req, res, (err, userData, audience) => {
     if (err) return cb(err)
 
     const { email, changeUrl } = userData
 
-    this.Users.createChangeToken(email, (err, changeToken) => {
+    this.Users.createChangeToken(email, audience, (err, changeToken) => {
       if (err) return cb(err)
-
-      let formattedChangeUrl = changeUrl
-      if (changeUrl) {
-        const urlObj = URL.parse(changeUrl, true)
-        urlObj.query.changeToken = changeToken
-        urlObj.query.email = email
-        formattedChangeUrl = URL.format(urlObj)
-      }
 
       const emailOpts = {
         ...userData,
         type: 'change-password-request',
         email,
-        changeUrl: formattedChangeUrl,
+        changeUrl: emailLink(changeUrl, email, 'changeToken', changeToken),
         changeToken
       }
 
@@ -217,12 +193,12 @@ function changePasswordRequest (req, res, opts, cb) {
 }
 
 function changePassword (req, res, opts, cb) {
-  parseBody(req, res, (err, userData) => {
+  parseBody(req, res, (err, userData, audience) => {
     if (err) return cb(err)
 
     const { email, password, changeToken } = userData
 
-    this.Users.changePassword(email, password, changeToken, err => {
+    this.Users.changePassword(email, password, changeToken, audience, err => {
       if (err) {
         err.statusCode = clientErrors[err.message] || 500
         return cb(err)
@@ -231,7 +207,7 @@ function changePassword (req, res, opts, cb) {
       this.Users.checkPassword(email, password, (err, user) => {
         if (err) return cb(err)
 
-        const authToken = this.Tokens.encode(email)
+        const authToken = this.Tokens.encode(email, audience, 'change-password')
         const hash = this.Users.hashEmail(email)
         if (this.Expiry) {
           this.Expiry.set(hash, (err, data) => {
@@ -255,27 +231,19 @@ function changePassword (req, res, opts, cb) {
 }
 
 function magicRequest (req, res, opts, cb) {
-  parseBody(req, res, (err, userData) => {
+  parseBody(req, res, (err, userData, audience) => {
     if (err) return cb(err)
 
     const { email, magicUrl } = userData
 
-    this.Users.createMagicToken(email, (err, magicToken) => {
+    this.Users.createMagicToken(email, audience, (err, magicToken) => {
       if (err) return cb(err)
-
-      let formattedMagicUrl = magicUrl
-      if (magicUrl) {
-        const urlObj = URL.parse(magicUrl, true)
-        urlObj.query.magicToken = magicToken
-        urlObj.query.email = email
-        formattedMagicUrl = URL.format(urlObj)
-      }
 
       const emailOpts = {
         ...userData,
         type: 'magic-request',
         email,
-        magicUrl: formattedMagicUrl,
+        magicUrl: emailLink(magicUrl, email, 'magicToken', magicToken),
         magicToken
       }
 
@@ -296,18 +264,18 @@ function magicRequest (req, res, opts, cb) {
 }
 
 function magicLogin (req, res, opts, cb) {
-  parseBody(req, res, (err, userData) => {
+  parseBody(req, res, (err, userData, audience) => {
     if (err) return cb(err)
 
     const { email, magicToken } = userData
 
-    this.Users.checkMagicToken(email, magicToken, (err, user) => {
+    this.Users.checkMagicToken(email, magicToken, audience, (err, user) => {
       if (err) {
         err.statusCode = clientErrors[err.message] || 500
         return cb(err)
       }
 
-      const authToken = this.Tokens.encode(email)
+      const authToken = this.Tokens.encode(email, audience, 'magic')
 
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
@@ -324,69 +292,11 @@ function magicLogin (req, res, opts, cb) {
 }
 
 function googleAuth (req, res, opts, cb) {
-  const reqUrl = URL.parse(req.url, true)
-
-  const { redirectUrl, redirectParam = 'jwt' } = reqUrl.query
-
-  if (!redirectUrl) {
-    return cb(new Error('redirectUrl is required'))
-  }
-
-  const scopes = ['https://www.googleapis.com/auth/userinfo.email']
-
-  const authUrl = this.googleClient.generateAuthUrl({
-    access_type: 'offline',
-    prompt: 'select_account',
-    state: JSON.stringify({ redirectUrl, redirectParam }),
-    scope: scopes
-  })
-
-  res.writeHead(302, { Location: authUrl })
-  res.end()
+  this.google.auth(req, res, opts, cb)
 }
 
 function googleCallback (req, res, opts, cb) {
-  const googleClient = this.googleClient
-  const reqUrl = URL.parse(req.url, true)
-  const { code, state } = reqUrl.query
-
-  if (!code) return cb(badRequest('code is required'))
-  if (!state) return cb(badRequest('state is required'))
-
-  let callbackState
-  try {
-    callbackState = JSON.parse(state)
-  } catch (err) {
-    return cb(badRequest('state must be valid JSON'))
-  }
-
-  const { redirectUrl, redirectParam = 'jwt' } = callbackState
-  if (!redirectUrl) return cb(badRequest('redirectUrl is required'))
-
-  googleClient
-    .getToken(code)
-    .then(({ tokens }) => {
-      const userInfo = tokens && tokens.id_token
-        ? jwt.decode(tokens.id_token)
-        : null
-
-      if (!userInfo || !userInfo.email) {
-        throw badRequest('Google token did not include an email')
-      }
-
-      const authToken = this.Tokens.encode(userInfo.email)
-
-      const parsedRedirectUrl = URL.parse(redirectUrl, true)
-      parsedRedirectUrl.query[redirectParam] = authToken
-      const destination = URL.format(parsedRedirectUrl)
-
-      res.writeHead(302, { Location: destination })
-      res.end()
-    })
-    .catch(err => {
-      if (!err.statusCode) err.statusCode = 400
-      cb(err)
-    })
+  this.google.callback(req, res, opts, cb)
 }
 
 function badRequest (message) {
@@ -405,11 +315,35 @@ function expired (req, res, opts, cb) {
   })
 }
 
+function emailLink (link, email, key, token) {
+  if (!link) return link
+  const url = new URL(link)
+  url.searchParams.set(key, token)
+  url.searchParams.set('email', email)
+  return url.href
+}
+
 function parseBody (req, res, cb) {
+  // Browser Origin labels the app; it is not proof of a user's identity.
+  const audience = req.headers.origin
+  if (!Tokens.isOrigin(audience)) return cb(badRequest('Invalid application origin'))
   jsonBody(req, res, (err, parsed) => {
-    if (typeof (parsed || {}).email === 'string') {
-      parsed.email = parsed.email.toLowerCase()
+    if (err || !parsed || typeof parsed.email !== 'string') {
+      return cb(badRequest('Invalid request'))
     }
-    cb(err, parsed)
+    parsed.email = parsed.email.toLowerCase()
+    for (const link of [parsed.confirmUrl, parsed.changeUrl, parsed.magicUrl]) {
+      if (link == null || link === '') continue
+      try {
+        const url = new URL(link)
+        if (typeof link !== 'string' || url.protocol !== 'https:' ||
+            url.origin !== audience || url.username || url.password) {
+          return cb(badRequest('Invalid email link'))
+        }
+      } catch {
+        return cb(badRequest('Invalid email link'))
+      }
+    }
+    cb(null, parsed, audience)
   })
 }
