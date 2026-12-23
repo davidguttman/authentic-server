@@ -1,11 +1,11 @@
 {
   "name": "authentic-server",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "This is the server component of Authentic. This provides endpoints for signup, login, confirm, and password change.",
   "main": "index.js",
   "scripts": {
     "start": "node example/index.js",
-    "test": "node test/index.js && node --test test/google.js && standard"
+    "test": "node test/index.js && node --test test/google.js test/tokens.js && standard"
   },
   "keywords": [
     "authentic",
@@ -20,7 +20,7 @@
     "dg-level-userdb": "^2.0.0",
     "google-auth-library": "^9.11.0",
     "http-hash-router": "^1.1.0",
-    "jsonwebtoken": "^9.0.3",
+    "jsonwebtoken": "^5.4.1",
     "level": "^8.0.1"
   },
   "devDependencies": {

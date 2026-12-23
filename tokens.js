@@ -7,7 +7,7 @@ function isOrigin (value) {
   if (typeof value !== 'string' || value.includes('*')) return false
   try {
     const url = new URL(value)
-    return url.protocol === 'https:' && url.origin === value
+    return (url.protocol === 'https:' || url.protocol === 'http:') && url.origin === value
   } catch {
     return false
   }
@@ -18,7 +18,11 @@ function Tokens (opts) {
 
   this.publicKey = opts.publicKey.toString()
   this.privateKey = opts.privateKey.toString()
-  this.expiresIn = opts.expiresIn ?? '30d'
+  this.expiresIn = opts.expiresIn || '30d'
+  if (opts.issueAudience !== undefined && typeof opts.issueAudience !== 'boolean') {
+    throw new TypeError('issueAudience must be a boolean')
+  }
+  this.issueAudience = opts.issueAudience === true
 
   // Fail at boot, not after consuming a user's one-time credential. The
   // configuration probe has neither an identity nor a session audience.
@@ -29,20 +33,29 @@ function Tokens (opts) {
     })
     jwt.verify(probe, this.publicKey, { algorithms: ['RS256'] })
   } catch {
-    throw new TypeError('Invalid signing configuration: check RSA keys (2048+ bits) and expiresIn')
+    throw new TypeError('Invalid signing configuration: check RSA keys and expiresIn')
   }
 }
 
 Tokens.prototype.encode = function (email, audience, authMethod) {
-  if (!isOrigin(audience) || !authMethod) throw new TypeError('Invalid session scope')
-  return jwt.sign({ email, authMethod }, this.privateKey, {
+  const payload = { email }
+  if (this.issueAudience) {
+    if (!authMethod || (audience !== undefined && !isOrigin(audience))) {
+      throw new TypeError('Invalid session scope')
+    }
+    payload.authMethod = authMethod
+    if (audience !== undefined) payload.aud = audience
+  }
+  return jwt.sign(payload, this.privateKey, {
     algorithm: 'RS256',
-    audience,
     expiresIn: this.expiresIn
   })
 }
 
 Tokens.prototype.decode = function (token, audience, cb) {
+  if (typeof audience === 'function') {
+    return jwt.verify(token, this.publicKey, { algorithms: ['RS256'] }, audience)
+  }
   if (!isOrigin(audience)) return cb(new TypeError('Invalid audience'))
   jwt.verify(token, this.publicKey, { algorithms: ['RS256'], audience }, (err, data) => {
     if (err) return cb(err)

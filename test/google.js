@@ -5,6 +5,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { OAuth2Client } = require('google-auth-library')
 const Google = require('../google')
+const Tokens = require('../tokens')
+const jwt = require('jsonwebtoken')
 
 const options = {
   googleClientId: 'test-id',
@@ -14,7 +16,7 @@ const options = {
   publicKey: fs.readFileSync(path.join(__dirname, 'rsa-public.pem'))
 }
 
-function fixture (t) {
+function fixture (t, overrides) {
   const exchange = t.mock.method(OAuth2Client.prototype, 'getToken', async () => ({
     tokens: { id_token: 'google-id' }
   }))
@@ -22,7 +24,7 @@ function fixture (t) {
     getPayload: () => ({ email: 'user@example.com', email_verified: true })
   }))
   const encode = t.mock.fn(() => 'authentic-token')
-  const google = Google(options, { encode })
+  const google = Google({ ...options, issueAudience: true, ...overrides }, { encode })
   return { ...google, exchange, verify, encode }
 }
 
@@ -50,6 +52,47 @@ async function begin (google, params = { redirectUrl: 'https://new-app.example/l
   const callbackUrl = '/auth/google/callback?code=code&state=' + query.get('state')
   return { headers, query, cookie, callbackUrl }
 }
+
+test('an unchanged server still supports cookie-free Google callbacks and 5.0 claims', async t => {
+  const { exchange } = fixture(t)
+  const google = Google(options, Tokens(options))
+  const params = new URLSearchParams({
+    redirectUrl: 'https://app.example/cb#hash',
+    redirectParam: 'session.token'
+  })
+  const response = await request(google.auth, '/auth/google?' + params)
+  assert.equal(response.headers['set-cookie'], undefined)
+  const state = new URL(response.headers.location).searchParams.get('state')
+  const callback = '/auth/google/callback?code=test&state=' + encodeURIComponent(state)
+  await assert.rejects(request(google.callback, callback + 'x'), { statusCode: 400 })
+  assert.equal(exchange.mock.callCount(), 0)
+  const result = await request(google.callback, callback)
+  const destination = new URL(result.headers.location)
+  assert.equal(destination.hash, '#hash')
+  const data = jwt.verify(destination.searchParams.get('session.token'), options.publicKey, { algorithms: ['RS256'] })
+  assert.deepEqual(Object.keys(data).sort(), ['email', 'exp', 'iat'])
+  assert.equal(data.exp - data.iat, 30 * 86400)
+})
+
+test('cookie-free login supports legacy native and relative callbacks without an audience', async t => {
+  fixture(t)
+  const google = Google(options, Tokens(options))
+  for (const redirectUrl of ['myapp://login/callback', 'com.example.app:/login', '/callback', './cb']) {
+    const params = new URLSearchParams({ redirectUrl })
+    const response = await request(google.auth, '/auth/google?' + params)
+    const state = new URL(response.headers.location).searchParams.get('state')
+    const result = await request(google.callback, '/auth/google/callback?code=test&state=' + state)
+    const url = new URL(result.headers.location, options.googleRedirectUrl)
+    const data = jwt.verify(url.searchParams.get('jwt'), options.publicKey, { algorithms: ['RS256'] })
+    assert.equal(data.aud, undefined)
+    url.search = ''
+    assert.equal(url.href, new URL(redirectUrl, options.googleRedirectUrl).href)
+  }
+  for (const redirectUrl of ['javascript:alert(1)', 'data:text/html,x', 'file:///etc/', '//other.example']) {
+    const params = new URLSearchParams({ redirectUrl })
+    await assert.rejects(request(google.auth, '/auth/google?' + params), { statusCode: 400 })
+  }
+})
 
 test('only the canonical redirect origin is the audience; preserve query and popup fragment', async t => {
   const google = fixture(t)
@@ -86,10 +129,44 @@ test('permissionless HTTPS origin with default port and default parameter', asyn
   assert.equal(google.encode.mock.calls[0].arguments[1], 'https://unregistered.example')
 })
 
+test('HTTPS issuer can sign in a local frontend without granting production audience', async t => {
+  fixture(t)
+  const tokens = Tokens({ ...options, issueAudience: true })
+  const google = Google({ ...options, issueAudience: true }, tokens)
+  for (const origin of ['http://localhost:5173', 'http://127.0.0.1:3000', 'http://[::1]:5000']) {
+    const { callbackUrl, cookie, headers } = await begin(google, {
+      redirectUrl: origin + '/cb', aud: 'https://app.example'
+    })
+    assert.match(headers['set-cookie'], /^__Host-.*; Secure;/)
+    const result = await request(google.callback, callbackUrl, cookie)
+    const destination = new URL(result.headers.location)
+    assert.equal(destination.origin, origin)
+    const token = destination.searchParams.get('jwt')
+    const trusted = { algorithms: ['RS256'], audience: ['https://app.example', origin] }
+    const data = jwt.verify(token, options.publicKey, trusted)
+    assert.equal(data.aud, origin)
+    assert.equal(data.authMethod, 'google')
+    assert.equal(data.exp - data.iat, 30 * 86400)
+    assert.throws(() => jwt.verify(token, options.publicKey, {
+      algorithms: ['RS256'], audience: 'https://app.example'
+    }), /audience/)
+  }
+})
+
+test('HTTP localhost development keeps the scheme and port of the app, not the issuer', async t => {
+  const google = fixture(t, { googleRedirectUrl: 'http://localhost:1337/auth/google/callback' })
+  const { callbackUrl, cookie, headers } = await begin(google, { redirectUrl: 'http://127.0.0.1:3000/cb' })
+  assert.doesNotMatch(headers['set-cookie'], /__Host-|; Secure/)
+  const result = await request(google.callback, callbackUrl, cookie)
+  assert.equal(result.headers.location, 'http://127.0.0.1:3000/cb?jwt=authentic-token')
+  assert.equal(google.encode.mock.calls[0].arguments[1], 'http://127.0.0.1:3000')
+})
+
 test('reject unsafe and ambiguous redirect requests', async t => {
   const google = fixture(t)
   for (const redirectUrl of [
-    '', 'relative', '//app.example', 'javascript:alert(1)', 'http://127.0.0.1/cb',
+    '', 'relative', '//app.example', 'javascript:alert(1)', 'http://app.example/cb',
+    'http://localhost.example/cb', 'http://127.0.0.1.example/cb', 'http://[::2]/',
     'https:/missing-slash', 'https:///bad', 'https://trusted.example@other.example',
     'https://app.example\\@other.example', 'https://app.example\n.test',
     'https://@app.example/', 'https://%61pp.example/', 'https://app.example/x\0',

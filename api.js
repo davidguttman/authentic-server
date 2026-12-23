@@ -32,6 +32,8 @@ API.prototype.magicLogin = magicLogin
 API.prototype.googleAuth = googleAuth
 API.prototype.googleCallback = googleCallback
 API.prototype.expired = expired
+API.prototype.parseBody = parseBody
+API.prototype.parseEmailRequest = parseEmailRequest
 
 function API (opts) {
   if (!(this instanceof API)) return new API(opts)
@@ -59,10 +61,10 @@ function publicKey (req, res, opts, cb) {
 }
 
 function signup (req, res, opts, cb) {
-  parseBody(req, res, (err, userData, audience) => {
+  this.parseEmailRequest(req, res, 'confirm', (err, userData, audience, emailLink) => {
     if (err) return cb(err)
 
-    const { email, password: pass, confirmUrl } = userData
+    const { email, password: pass } = userData
 
     this.Users.createUser(email, pass, audience, (err, user) => {
       if (err) {
@@ -74,7 +76,7 @@ function signup (req, res, opts, cb) {
         ...userData,
         type: 'signup',
         email,
-        confirmUrl: emailLink(confirmUrl, email, 'confirmToken', user.data.confirmToken),
+        confirmUrl: emailLink(user.data.confirmToken),
         confirmToken: user.data.confirmToken
       }
       delete emailOpts.password
@@ -99,12 +101,12 @@ function signup (req, res, opts, cb) {
 }
 
 function confirm (req, res, opts, cb) {
-  parseBody(req, res, (err, userData, audience) => {
+  this.parseBody(req, res, (err, userData, origin) => {
     if (err) return cb(err)
 
     const { email, confirmToken } = userData
 
-    this.Users.confirmUser(email, confirmToken, audience, err => {
+    this.Users.confirmUser(email, confirmToken, origin, (err, audience) => {
       if (err) {
         err.statusCode = clientErrors[err.message] || 500
         return cb(err)
@@ -126,16 +128,16 @@ function confirm (req, res, opts, cb) {
 }
 
 function login (req, res, opts, cb) {
-  parseBody(req, res, (err, userData, audience) => {
+  this.parseBody(req, res, (err, userData, audience) => {
     if (err) return cb(err)
 
     const { email, password: pass } = userData
 
     this.Users.checkPassword(email, pass, (err, user) => {
-      if (err && ['Password Mismatch', 'User Not Found'].includes(err.message)) {
-        return cb(Object.assign(new Error('Invalid credentials'), { statusCode: 401 }))
+      if (err) {
+        err.statusCode = clientErrors[err.message] || 500
+        return cb(err)
       }
-      if (err) return cb(err)
 
       const isConfirmed = (user.data || {}).emailConfirmed
       if (!isConfirmed) {
@@ -160,10 +162,10 @@ function login (req, res, opts, cb) {
 }
 
 function changePasswordRequest (req, res, opts, cb) {
-  parseBody(req, res, (err, userData, audience) => {
+  this.parseEmailRequest(req, res, 'change', (err, userData, audience, emailLink) => {
     if (err) return cb(err)
 
-    const { email, changeUrl } = userData
+    const { email } = userData
 
     this.Users.createChangeToken(email, audience, (err, changeToken) => {
       if (err) return cb(err)
@@ -172,7 +174,7 @@ function changePasswordRequest (req, res, opts, cb) {
         ...userData,
         type: 'change-password-request',
         email,
-        changeUrl: emailLink(changeUrl, email, 'changeToken', changeToken),
+        changeUrl: emailLink(changeToken),
         changeToken
       }
 
@@ -193,12 +195,12 @@ function changePasswordRequest (req, res, opts, cb) {
 }
 
 function changePassword (req, res, opts, cb) {
-  parseBody(req, res, (err, userData, audience) => {
+  this.parseBody(req, res, (err, userData, origin) => {
     if (err) return cb(err)
 
     const { email, password, changeToken } = userData
 
-    this.Users.changePassword(email, password, changeToken, audience, err => {
+    this.Users.changePassword(email, password, changeToken, origin, (err, audience) => {
       if (err) {
         err.statusCode = clientErrors[err.message] || 500
         return cb(err)
@@ -231,10 +233,10 @@ function changePassword (req, res, opts, cb) {
 }
 
 function magicRequest (req, res, opts, cb) {
-  parseBody(req, res, (err, userData, audience) => {
+  this.parseEmailRequest(req, res, 'magic', (err, userData, audience, emailLink) => {
     if (err) return cb(err)
 
-    const { email, magicUrl } = userData
+    const { email } = userData
 
     this.Users.createMagicToken(email, audience, (err, magicToken) => {
       if (err) return cb(err)
@@ -243,7 +245,7 @@ function magicRequest (req, res, opts, cb) {
         ...userData,
         type: 'magic-request',
         email,
-        magicUrl: emailLink(magicUrl, email, 'magicToken', magicToken),
+        magicUrl: emailLink(magicToken),
         magicToken
       }
 
@@ -264,12 +266,12 @@ function magicRequest (req, res, opts, cb) {
 }
 
 function magicLogin (req, res, opts, cb) {
-  parseBody(req, res, (err, userData, audience) => {
+  this.parseBody(req, res, (err, userData, origin) => {
     if (err) return cb(err)
 
     const { email, magicToken } = userData
 
-    this.Users.checkMagicToken(email, magicToken, audience, (err, user) => {
+    this.Users.checkMagicToken(email, magicToken, origin, (err, audience) => {
       if (err) {
         err.statusCode = clientErrors[err.message] || 500
         return cb(err)
@@ -315,35 +317,52 @@ function expired (req, res, opts, cb) {
   })
 }
 
-function emailLink (link, email, key, token) {
-  if (!link) return link
-  const url = new URL(link)
-  url.searchParams.set(key, token)
-  url.searchParams.set('email', email)
-  return url.href
-}
-
 function parseBody (req, res, cb) {
   // Browser Origin labels the app; it is not proof of a user's identity.
-  const audience = req.headers.origin
-  if (!Tokens.isOrigin(audience)) return cb(badRequest('Invalid application origin'))
+  const origin = req.headers.origin
+  const audience = Tokens.isOrigin(origin) ? origin : undefined
+  if (this.Tokens.issueAudience && !audience && origin !== undefined && origin !== 'null') {
+    return cb(badRequest('Invalid application origin'))
+  }
   jsonBody(req, res, (err, parsed) => {
     if (err || !parsed || typeof parsed.email !== 'string') {
       return cb(badRequest('Invalid request'))
     }
     parsed.email = parsed.email.toLowerCase()
-    for (const link of [parsed.confirmUrl, parsed.changeUrl, parsed.magicUrl]) {
-      if (link == null || link === '') continue
+    cb(null, parsed, audience)
+  })
+}
+
+function parseEmailRequest (req, res, kind, cb) {
+  this.parseBody(req, res, (err, data, origin) => {
+    if (err) return cb(err)
+    const link = data[kind + 'Url']
+    let url, audience
+    if (link != null && link !== '') {
+      if (typeof link !== 'string') return cb(badRequest('Invalid email link'))
       try {
-        const url = new URL(link)
-        if (typeof link !== 'string' || url.protocol !== 'https:' ||
-            url.origin !== audience || url.username || url.password) {
-          return cb(badRequest('Invalid email link'))
-        }
+        // Parse relative links without inferring an audience from the base.
+        url = new URL(link, 'https://relative.invalid/')
       } catch {
         return cb(badRequest('Invalid email link'))
       }
+      if (url.username || url.password || ['javascript:', 'data:', 'vbscript:'].includes(url.protocol)) {
+        return cb(badRequest('Invalid email link'))
+      }
+      if (this.Tokens.issueAudience && /^https?:\/\//i.test(link) && url.origin === origin) {
+        audience = origin
+      }
     }
-    cb(null, parsed, audience)
+    cb(null, data, audience, function emailLink (token) {
+      if (!url) return link
+      url.searchParams.set(kind + 'Token', token)
+      url.searchParams.set('email', data.email)
+      // Preserve relative paths (including ../) without leaking the parser's
+      // placeholder origin. Opaque native URLs can also retain raw quotes.
+      const href = /^[a-z][\w+.-]*:/i.test(link)
+        ? url.href
+        : link.split(/[?#]/, 1)[0] + url.search + url.hash
+      return href.replace(/[\s"'<>\p{Cc}]/gu, c => c === "'" ? '%27' : encodeURIComponent(c))
+    })
   })
 }

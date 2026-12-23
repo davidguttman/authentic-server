@@ -83,7 +83,7 @@ Users.prototype.createUser = function (email, password, audience, cb) {
   })
 }
 
-Users.prototype.confirmUser = function (email, token, audience, cb) {
+Users.prototype.confirmUser = function (email, token, origin, cb) {
   this.findUser(email, (err, user) => {
     if (err) return cb(err)
 
@@ -91,7 +91,8 @@ Users.prototype.confirmUser = function (email, token, audience, cb) {
       return cb(new Error('Already Confirmed'))
     }
 
-    if (!token || user.data.confirmToken !== token || user.data.confirmAudience !== audience) {
+    const audience = user.data.confirmAudience
+    if (!matchesChallenge(user.data.confirmToken, token, audience, origin)) {
       return cb(new Error('Token Mismatch'))
     }
 
@@ -99,11 +100,11 @@ Users.prototype.confirmUser = function (email, token, audience, cb) {
     user.data.confirmToken = undefined
     user.data.confirmAudience = undefined
 
-    this.db.modifyUser(email, user.data, cb)
+    this.db.modifyUser(email, user.data, err => cb(err, audience))
   })
 }
 
-Users.prototype.changePassword = function (email, password, token, audience, cb) {
+Users.prototype.changePassword = function (email, password, token, origin, cb) {
   if (!token) return cb(new Error('Invalid Token'))
   if (!validPassword(password)) return cb(new Error('Invalid Password'))
 
@@ -112,7 +113,8 @@ Users.prototype.changePassword = function (email, password, token, audience, cb)
 
     if (!user.data.changeToken) return cb(new Error('Token Expired'))
 
-    if (user.data.changeToken !== token || user.data.changeAudience !== audience) {
+    const audience = user.data.changeAudience
+    if (!matchesChallenge(user.data.changeToken, token, audience, origin)) {
       return cb(new Error('Token Mismatch'))
     }
 
@@ -128,7 +130,7 @@ Users.prototype.changePassword = function (email, password, token, audience, cb)
       user.data.changeExpires = undefined
       user.data.emailConfirmed = true
 
-      this.db.modifyUser(email, user.data, cb)
+      this.db.modifyUser(email, user.data, err => cb(err, audience))
     })
   })
 }
@@ -252,11 +254,14 @@ Users.prototype.createWithMagicToken = function (email, audience, expires, cb) {
   })
 }
 
-Users.prototype.checkMagicToken = function (email, token, audience, cb) {
+Users.prototype.checkMagicToken = function (email, token, origin, cb) {
   this.findUser(email, (err, user) => {
     if (err) return cb(err)
 
-    if (!token || user.data.magicToken !== token || user.data.magicAudience !== audience) return cb(new Error('Token Mismatch'))
+    const audience = user.data.magicAudience
+    if (!matchesChallenge(user.data.magicToken, token, audience, origin)) {
+      return cb(new Error('Token Mismatch'))
+    }
 
     if (!(user.data.magicExpires > Date.now())) {
       return cb(new Error('Token Expired'))
@@ -267,12 +272,18 @@ Users.prototype.checkMagicToken = function (email, token, audience, cb) {
     user.data.magicExpires = undefined
     user.data.emailConfirmed = true
 
-    this.db.modifyUser(email, user.data, cb)
+    this.db.modifyUser(email, user.data, err => cb(err, audience))
   })
 }
 
 Users.prototype.hashEmail = function (email) {
   return crypto.createHash('sha256').update(email).digest('hex')
+}
+
+// A pre-upgrade link can be redeemed anywhere but remains unscoped. Only the
+// stored audience, never the redemption request, flows into the session.
+function matchesChallenge (storedToken, token, audience, origin) {
+  return !!token && storedToken === token && (audience === undefined || audience === origin)
 }
 
 function generateToken (len, encoding, cb) {

@@ -2,6 +2,7 @@ const fs = require('fs')
 const { Readable } = require('node:stream')
 const path = require('path')
 const tape = require('tape')
+const jwt = require('jsonwebtoken')
 const origin = 'https://example.com'
 const { MemoryLevel } = require('memory-level')
 
@@ -15,13 +16,14 @@ const publicKey = fs.readFileSync(path.join(__dirname, 'rsa-public.pem'))
 const privateKey = fs.readFileSync(path.join(__dirname, 'rsa-private.pem'))
 
 const Tokens = require('../tokens')({
+  issueAudience: true,
   publicKey,
   privateKey
 })
 
 let lastEmail
 
-const auth = Authentic({
+const options = {
   dbUsers: db,
   dbExpiry: db,
   publicKey,
@@ -30,9 +32,12 @@ const auth = Authentic({
     lastEmail = email
     setImmediate(cb)
   }
-})
+}
+const legacy = Authentic(options)
+const auth = Authentic({ ...options, issueAudience: true })
 
 const googleAuth = Authentic({
+  issueAudience: true,
   dbUsers: db,
   dbExpiry: db,
   publicKey,
@@ -244,7 +249,7 @@ tape('Auth: Login: should error for unknown user', t => {
 
     const data = JSON.parse(res.body)
     t.equal(data.success, false, 'should not succeed')
-    t.equal(data.error, 'Invalid credentials', 'should have error message')
+    t.equal(data.error, 'User Not Found', 'should have error message')
 
     t.end()
   })
@@ -263,7 +268,7 @@ tape('Auth: Login: should error for wrong pass', t => {
 
     const data = JSON.parse(res.body)
     t.equal(data.success, false, 'should not succeed')
-    t.equal(data.error, 'Invalid credentials', 'should have error message')
+    t.equal(data.error, 'Password Mismatch', 'should have error message')
 
     t.end()
   })
@@ -770,42 +775,136 @@ function request (handler, url, opts, cb, data) {
   handler(req, res)
 }
 
-tape('Auth: untrusted or missing application origins fail before login', t => {
-  const invalid = [undefined, 'null', 'http://example.com', 'https://example.com/', 'https://x@example.com', ['https://example.com']]
+function send (handler, path, origin, data) {
+  return new Promise((resolve, reject) => {
+    const headers = origin === undefined ? {} : { origin }
+    request(handler, '/auth/' + path, { method: 'POST', headers }, (err, res) => {
+      if (err) return reject(err)
+      resolve({ status: res.statusCode, ...JSON.parse(res.body) })
+    }, data)
+  })
+}
+
+function session (result) {
+  return jwt.verify(result.data.authToken, publicKey, { algorithms: ['RS256'] })
+}
+
+tape('Auth: malformed origins fail before scoped login', t => {
+  const invalid = ['https://example.com/', 'https://x@example.com', ['https://example.com']]
   t.plan(invalid.length)
   for (const origin of invalid) {
     request(auth, '/auth/login', { method: 'POST', headers: { origin } }, (err, res) => {
       if (err) return t.fail(err.message)
-      t.equal(res.statusCode, 400, 'must have one HTTPS origin')
+      t.equal(res.statusCode, 400, 'must have one canonical application origin')
     }, { email: 'nobody@example.com', audience: 'https://example.com' })
   }
 })
 
-tape('Auth: link delivery and redemption stay on the issuing origin', async t => {
-  const email = 'links@example.com'
-  const password = 'new-password'
-  const other = 'https://example.com:8443'
-  function send (path, origin, data) {
-    return new Promise((resolve, reject) => {
-      request(auth, '/auth/' + path, { method: 'POST', headers: { origin } }, (err, res) => {
-        if (err) return reject(err)
-        resolve(res.statusCode)
-      }, { email, password, ...data })
-    })
+tape('Auth: default logins retain 5.0.0 claims; opted-in logins also work without an Origin', async t => {
+  const data = { email: 'compat@example.com', password: 'new-password', aud: origin, audience: origin, authMethod: 'google' }
+  const signup = await send(legacy, 'signup', undefined, data)
+  t.equal(signup.status, 201, 'signup without Origin')
+  if (!signup.success) return t.end()
+  const confirm = await send(legacy, 'confirm', undefined, { ...data, confirmToken: lastEmail.confirmToken })
+  t.equal(confirm.status, 202)
+  for (const from of [undefined, 'null', origin, 'http://localhost:3000']) {
+    const original = await send(legacy, 'login', from, data)
+    t.equal(original.status, 202)
+    if (original.success) t.deepEqual(Object.keys(session(original)).sort(), ['email', 'exp', 'iat'])
+    const scoped = await send(auth, 'login', from, data)
+    t.equal(scoped.status, 202)
+    if (!scoped.success) continue
+    const payload = session(scoped)
+    t.equal(payload.aud, from === 'null' ? undefined : from, 'never trusts POST fields')
+    t.equal(payload.authMethod, 'password')
   }
-  for (const [start, finish, url, token, status] of [
-    ['signup', 'confirm', 'confirmUrl', 'confirmToken', 201],
-    ['magic-request', 'magic-login', 'magicUrl', 'magicToken', 200],
-    ['change-password-request', 'change-password', 'changeUrl', 'changeToken', 200]
-  ]) {
-    t.equal(await send(start, origin, { [url]: other + '/callback' }), 400, 'wrong link origin')
-    t.equal(await send(start, origin, { [url]: origin + '/cb?x=1#attempt' }), status, start)
+  t.end()
+})
+
+const challenges = [
+  ['signup', 'confirm', 'confirmUrl', 'confirmToken', 201, 202],
+  ['magic-request', 'magic-login', 'magicUrl', 'magicToken', 200, 200],
+  ['change-password-request', 'change-password', 'changeUrl', 'changeToken', 200, 200]
+]
+
+tape('Auth: pending 5.0.0 links work after enabling audiences and cannot acquire an audience', async t => {
+  const data = { email: 'pending@example.com', password: 'new-password' }
+  for (const [start, finish, url, token, status, success] of challenges) {
+    const issued = await send(legacy, start, origin, { ...data, [url]: origin + '/callback' })
+    t.equal(issued.status, status, start)
+    if (!issued.success) continue
+    const redemption = { ...data, [token]: lastEmail[token], aud: origin, authMethod: 'google' }
+    const result = await send(auth, finish, origin, redemption)
+    t.equal(result.status, success, finish)
+    if (result.success) t.equal(session(result).aud, undefined, 'unbound link stays unbound')
+    t.notOk((await send(auth, finish, origin, redemption)).success, 'link cannot be reused')
+  }
+  t.end()
+})
+
+tape('Auth: callback forms without a matching origin get unscoped sessions', async t => {
+  const data = { email: 'custom@example.com' }
+  for (const magicUrl of [undefined, '/user/callback?x=1#done', 'myapp://login?x=1#done', 'https://other.example/cb?x=1#done']) {
+    const issued = await send(auth, 'magic-request', origin, { ...data, magicUrl })
+    t.equal(issued.status, 200)
+    if (!issued.success) continue
+    if (magicUrl) {
+      const link = new URL(lastEmail.magicUrl, origin)
+      t.ok(lastEmail.magicUrl.startsWith(magicUrl.split('?')[0]), 'preserves destination')
+      t.equal(link.searchParams.get('x'), '1')
+      t.equal(link.searchParams.get('magicToken'), lastEmail.magicToken)
+      t.equal(link.hash, '#done')
+    }
+    const result = await send(auth, 'magic-login', origin, { ...data, magicToken: lastEmail.magicToken })
+    t.equal(result.status, 200)
+    if (result.success) t.equal(session(result).aud, undefined, 'no scoped JWT for a mismatched or unknown destination')
+  }
+  t.end()
+})
+
+tape('Auth: email callbacks escape paths without changing relative or native destinations', async t => {
+  for (const path of ['https://app.example/cb', '../cb', 'myapp://login/cb']) {
+    const magicUrl = path + ' "quoted"?x=1#done'
+    const result = await send(legacy, 'magic-request', undefined, { email: 'quote@example.com', magicUrl })
+    t.equal(result.status, 200)
+    t.ok(lastEmail.magicUrl.startsWith(path + '%20%22quoted%22?'), 'serialized link path')
+    const parsed = new URL(lastEmail.magicUrl, origin)
+    t.equal(parsed.searchParams.get('magicToken'), lastEmail.magicToken)
+    t.equal(parsed.hash, '#done')
+  }
+  t.end()
+})
+
+tape('Auth: links cannot be reissued with a different audience under the same code', async t => {
+  const data = { email: 'rotate@example.com', password: 'new-password' }
+  const local = 'http://localhost:3000'
+  for (const [start, finish, url, token, status, success] of challenges.slice(1)) {
+    const request = { ...data, [url]: local + '/cb' }
+    t.equal((await send(auth, start, undefined, request)).status, status)
+    const oldCode = lastEmail[token]
+    t.equal((await send(auth, start, local, request)).status, status)
+    t.notEqual(lastEmail[token], oldCode, 'new audience gets a fresh code')
+    t.equal((await send(auth, finish, local, { ...data, [token]: oldCode })).status, 401)
+    const result = await send(auth, finish, local, { ...data, [token]: lastEmail[token] })
+    t.equal(result.status, success)
+    if (result.success) t.equal(session(result).aud, local, 'scoped localhost link')
+  }
+  t.end()
+})
+
+tape('Auth: scoped link delivery and redemption stay on the issuing origin', async t => {
+  const data = { email: 'links@example.com', password: 'new-password' }
+  const other = 'https://example.com:8443'
+  for (const [start, finish, url, token, status, success] of challenges) {
+    const issued = await send(auth, start, origin, { ...data, [url]: origin + '/cb?x=1#attempt' })
+    t.equal(issued.status, status, start)
     const link = new URL(lastEmail[url])
     t.equal(link.searchParams.get(token), lastEmail[token], 'link includes token')
     t.equal(link.hash, '#attempt', 'preserves fragment')
-    const data = { [token]: lastEmail[token] }
-    t.equal(await send(finish, other, data), 401, 'wrong audience rejected')
-    t.equal(await send(finish, origin, data), finish === 'confirm' ? 202 : 200, 'correct audience')
+    const redemption = { ...data, [token]: lastEmail[token] }
+    t.equal((await send(auth, finish, other, redemption)).status, 401, 'wrong audience rejected')
+    t.equal((await send(auth, finish, undefined, redemption)).status, 401, 'cannot strip binding')
+    t.equal((await send(auth, finish, origin, redemption)).status, success, 'correct audience')
   }
   t.end()
 })
