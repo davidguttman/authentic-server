@@ -1,11 +1,14 @@
 {
   "name": "authentic-server",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "This is the server component of Authentic. This provides endpoints for signup, login, confirm, and password change.",
   "main": "index.js",
+  "files": [
+    "*.js"
+  ],
   "scripts": {
     "start": "node example/index.js",
-    "test": "node test/index.js && standard"
+    "test": "node test/index.js && node --test test/google.js test/tokens.js && standard"
   },
   "keywords": [
     "authentic",
@@ -15,7 +18,6 @@
   "author": "David Guttman <david@guttman.io> (http://davidguttman.com/)",
   "license": "MIT",
   "dependencies": {
-    "@dguttman/node-url": "^0.11.3",
     "body": "^5.1.0",
     "corsify": "^2.1.0",
     "dg-level-userdb": "^2.0.0",
@@ -26,7 +28,6 @@
   },
   "devDependencies": {
     "bl": "^1.0.0",
-    "dg-servertest": "^1.2.2",
     "dotenv": "^16.4.5",
     "memory-level": "^1.0.0",
     "standard": "^17.1.0",

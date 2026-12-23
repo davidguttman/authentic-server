@@ -62,7 +62,7 @@ Users.prototype.checkPassword = function (email, pass, cb) {
   })
 }
 
-Users.prototype.createUser = function (email, password, cb) {
+Users.prototype.createUser = function (email, password, audience, cb) {
   if (!validEmail(email)) return cb(new Error('Invalid Email'))
   if (!validPassword(password)) return cb(new Error('Invalid Password'))
 
@@ -72,7 +72,7 @@ Users.prototype.createUser = function (email, password, cb) {
     generateToken(30, (err, token) => {
       if (err) return cb(err)
 
-      const data = { emailConfirmed: false, confirmToken: token }
+      const data = { emailConfirmed: false, confirmToken: token, confirmAudience: audience }
 
       this.db.addUser(email, password, data, err => {
         if (err) return cb(err)
@@ -83,7 +83,7 @@ Users.prototype.createUser = function (email, password, cb) {
   })
 }
 
-Users.prototype.confirmUser = function (email, token, cb) {
+Users.prototype.confirmUser = function (email, token, origin, cb) {
   this.findUser(email, (err, user) => {
     if (err) return cb(err)
 
@@ -91,18 +91,20 @@ Users.prototype.confirmUser = function (email, token, cb) {
       return cb(new Error('Already Confirmed'))
     }
 
-    if (user.data.confirmToken !== token) {
+    const audience = user.data.confirmAudience
+    if (!matchesChallenge(user.data.confirmToken, token, audience, origin)) {
       return cb(new Error('Token Mismatch'))
     }
 
     user.data.emailConfirmed = true
     user.data.confirmToken = undefined
+    user.data.confirmAudience = undefined
 
-    this.db.modifyUser(email, user.data, cb)
+    this.db.modifyUser(email, user.data, err => cb(err, audience))
   })
 }
 
-Users.prototype.changePassword = function (email, password, token, cb) {
+Users.prototype.changePassword = function (email, password, token, origin, cb) {
   if (!token) return cb(new Error('Invalid Token'))
   if (!validPassword(password)) return cb(new Error('Invalid Password'))
 
@@ -111,7 +113,8 @@ Users.prototype.changePassword = function (email, password, token, cb) {
 
     if (!user.data.changeToken) return cb(new Error('Token Expired'))
 
-    if (user.data.changeToken !== token) {
+    const audience = user.data.changeAudience
+    if (!matchesChallenge(user.data.changeToken, token, audience, origin)) {
       return cb(new Error('Token Mismatch'))
     }
 
@@ -123,15 +126,16 @@ Users.prototype.changePassword = function (email, password, token, cb) {
       if (err) return cb(err)
 
       user.data.changeToken = undefined
+      user.data.changeAudience = undefined
       user.data.changeExpires = undefined
       user.data.emailConfirmed = true
 
-      this.db.modifyUser(email, user.data, cb)
+      this.db.modifyUser(email, user.data, err => cb(err, audience))
     })
   })
 }
 
-Users.prototype.createChangeToken = function (email, expires, cb) {
+Users.prototype.createChangeToken = function (email, audience, expires, cb) {
   if (typeof expires === 'function') {
     cb = expires
     expires = Date.now() + 2 * 24 * 3600 * 1000
@@ -141,7 +145,7 @@ Users.prototype.createChangeToken = function (email, expires, cb) {
     if (err) {
       if (err.message === 'User Not Found') {
         // Create user and try again
-        return this.createWithPasswordChange(email, expires, cb)
+        return this.createWithPasswordChange(email, audience, expires, cb)
       }
       return cb(err)
     }
@@ -149,6 +153,7 @@ Users.prototype.createChangeToken = function (email, expires, cb) {
     if (user.data == null) user.data = {}
 
     const tokenValid =
+      user.data.changeAudience === audience &&
       user.data.changeToken && user.data.changeExpires >= Date.now()
 
     if (tokenValid) return cb(null, user.data.changeToken)
@@ -157,6 +162,7 @@ Users.prototype.createChangeToken = function (email, expires, cb) {
       if (err) return cb(err)
 
       user.data.changeToken = token
+      user.data.changeAudience = audience
       user.data.changeExpires = expires
 
       this.db.modifyUser(email, user.data, err => {
@@ -168,7 +174,7 @@ Users.prototype.createChangeToken = function (email, expires, cb) {
   })
 }
 
-Users.prototype.createWithPasswordChange = function (email, expires, cb) {
+Users.prototype.createWithPasswordChange = function (email, audience, expires, cb) {
   if (typeof expires === 'function') {
     cb = expires
     expires = Date.now() + 90 * 24 * 3600 * 1000
@@ -176,19 +182,19 @@ Users.prototype.createWithPasswordChange = function (email, expires, cb) {
 
   generateToken(16, (err, pw) => {
     if (err) return cb(err)
-    this.createUser(email, pw, (err, user) => {
+    this.createUser(email, pw, audience, (err, user) => {
       if (err) return cb(err)
 
-      this.confirmUser(email, user.data.confirmToken, err => {
+      this.confirmUser(email, user.data.confirmToken, audience, err => {
         if (err) return cb(err)
 
-        this.createChangeToken(email, expires, cb)
+        this.createChangeToken(email, audience, expires, cb)
       })
     })
   })
 }
 
-Users.prototype.createMagicToken = function (email, expires, cb) {
+Users.prototype.createMagicToken = function (email, audience, expires, cb) {
   if (typeof expires === 'function') {
     cb = expires
     expires = Date.now() + 2 * 24 * 3600 * 1000
@@ -198,7 +204,7 @@ Users.prototype.createMagicToken = function (email, expires, cb) {
     if (err) {
       if (err.message === 'User Not Found') {
         // Create user and try again
-        return this.createWithMagicToken(email, expires, cb)
+        return this.createWithMagicToken(email, audience, expires, cb)
       }
       return cb(err)
     }
@@ -206,6 +212,7 @@ Users.prototype.createMagicToken = function (email, expires, cb) {
     if (user.data == null) user.data = {}
 
     const tokenValid =
+      user.data.magicAudience === audience &&
       user.data.magicToken && user.data.magicExpires >= Date.now()
 
     if (tokenValid) return cb(null, user.data.magicToken)
@@ -214,6 +221,7 @@ Users.prototype.createMagicToken = function (email, expires, cb) {
       if (err) return cb(err)
 
       user.data.magicToken = token
+      user.data.magicAudience = audience
       user.data.magicExpires = expires
 
       this.db.modifyUser(email, user.data, err => {
@@ -225,7 +233,7 @@ Users.prototype.createMagicToken = function (email, expires, cb) {
   })
 }
 
-Users.prototype.createWithMagicToken = function (email, expires, cb) {
+Users.prototype.createWithMagicToken = function (email, audience, expires, cb) {
   if (typeof expires === 'function') {
     cb = expires
     expires = Date.now() + 2 * 24 * 3600 * 1000
@@ -234,38 +242,48 @@ Users.prototype.createWithMagicToken = function (email, expires, cb) {
   generateToken(16, (err, password) => {
     if (err) return cb(err)
 
-    this.createUser(email, password, (err, user) => {
+    this.createUser(email, password, audience, (err, user) => {
       if (err) return cb(err)
 
-      this.confirmUser(email, user.data.confirmToken, err => {
+      this.confirmUser(email, user.data.confirmToken, audience, err => {
         if (err) return cb(err)
 
-        this.createMagicToken(email, expires, cb)
+        this.createMagicToken(email, audience, expires, cb)
       })
     })
   })
 }
 
-Users.prototype.checkMagicToken = function (email, token, cb) {
+Users.prototype.checkMagicToken = function (email, token, origin, cb) {
   this.findUser(email, (err, user) => {
     if (err) return cb(err)
 
-    if (user.data.magicToken !== token) return cb(new Error('Token Mismatch'))
+    const audience = user.data.magicAudience
+    if (!matchesChallenge(user.data.magicToken, token, audience, origin)) {
+      return cb(new Error('Token Mismatch'))
+    }
 
     if (!(user.data.magicExpires > Date.now())) {
       return cb(new Error('Token Expired'))
     }
 
     user.data.magicToken = undefined
+    user.data.magicAudience = undefined
     user.data.magicExpires = undefined
     user.data.emailConfirmed = true
 
-    this.db.modifyUser(email, user.data, cb)
+    this.db.modifyUser(email, user.data, err => cb(err, audience))
   })
 }
 
 Users.prototype.hashEmail = function (email) {
   return crypto.createHash('sha256').update(email).digest('hex')
+}
+
+// A pre-upgrade link can be redeemed anywhere but remains unscoped. Only the
+// stored audience, never the redemption request, flows into the session.
+function matchesChallenge (storedToken, token, audience, origin) {
+  return !!token && storedToken === token && (audience === undefined || audience === origin)
 }
 
 function generateToken (len, encoding, cb) {

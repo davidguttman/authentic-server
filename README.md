@@ -86,7 +86,7 @@ const server = http.createServer(auth)
   * a string location of where to open (or create if it doesn't exist) a [levelDB](https://github.com/level/level) on disk
   * a `levelDB` compatible db instance (e.g. supports the [abstract-level]
   * a custom object with `put` and `iterator` functions that behave like `abstract-level` (not recommended)
-* `privateKey`: RSA private key in PEM format. Can be created with the command: `openssl genrsa 4096 > rsa-private.pem`
+* `privateKey`: RSA private key in PEM format. Use at least 2048 bits. Matching keys and token lifetime are checked at startup. Can be created with the command: `openssl genrsa 4096 > rsa-private.pem`
 * `publicKey`: RSA public key in PEM format. Can be created with the command: `openssl rsa -in rsa-private.pem -pubout > rsa-public.pem`
 * `sendEmail(emailOpts, done)`: please provide function that sends email how you'd like. Use the provided `emailOpts` to craft an email, send it, and call `done(err)` when finished.
   * Here's an [example using Mandrill/powerdrill](https://github.com/davidguttman/authentic-server/blob/master/example/send-email-mandrill.js), but [nodemailer](https://github.com/andris9/Nodemailer) or anything else would work great too.
@@ -118,6 +118,67 @@ Optional:
 
 * `prefix`: defaults to `/auth`. This is the path prefix for all `authentic-server` API endpoints. For example if you set prefix to `/awesome`, the endpoints will be `/awesome/signup`, `/awesome/login`, `/awesome/confirm`, etc...
 * `expiresIn`: defaults to `"30d"`. This is how long it takes before the token expires. Expressed in seconds or a string describing a time span [rauchg/ms](https://github.com/rauchg/ms.js). Eg: `60`, `"2 days"`, `"10h"`, `"7d"`
+* `issueAudience`: optional boolean, defaults to `false`. Set to `true` to add the sign-in method and, when known, the frontend origin to new sessions.
+
+## Optional application audiences (5.1)
+
+With the default configuration, JWTs still contain `email`, `iat` and `exp`.
+Sessions default to 30 days. Existing accounts, tokens and pending email links
+do not require a migration. The default does **not** isolate applications.
+
+To distinguish frontends that share one issuer:
+
+1. Check your API's JWT library. Some verifiers, including PyJWT, reject a
+   token containing `aud` unless configured with the expected audience.
+2. Enable `issueAudience: true` on the issuer. No frontend registration is
+   needed. After sign-in, a token for `http://localhost:5173` carries exactly
+   that origin, not the API's URL or the identity provider's URL.
+3. On each API, verify the signature and expiry and require one string `aud`
+   from your own list of trusted frontend origins. Reject missing or wrong
+   audiences when enforcing this policy. Users with old tokens will need to
+   sign in again then. Use `authentic-service` 1.1 or newer for the `audience`
+   option. Version 1.0 ignores that option.
+
+A single API can accept multiple frontends. For example, to trust only the
+two listed frontends and require a Google sign-in:
+
+```js
+const verify = require('authentic-service')({
+  server: 'https://auth.example.com',
+  audience: ['https://app.example.com', 'https://admin.example.com'],
+  allowLocalhost: false,
+  authMethod: 'google'
+})
+```
+
+By default, `authentic-service` 1.1 also accepts localhost and loopback
+development origins when an audience is configured. Set `allowLocalhost: false`
+for production-only access. Still check user permissions in your API.
+
+Use canonical origins (scheme, host and non-default port, without a path or
+trailing slash). Never choose the API's allowlist from request headers.
+Applications on different paths of the same origin share an audience.
+
+With issuance enabled, `authMethod` is one of `google`, `password`, `confirm`,
+`change-password` or `magic`. Neither claim can be set via a POST field.
+
+* Google: the final redirect URL determines the audience.
+* Password: the browser's HTTP(S) `Origin` determines the audience. Clients
+  with no Origin or an opaque (`null`) Origin still get a session without
+  `aud`. Non-browser clients can set Origin; it does not prove domain control.
+* Email: supply an absolute HTTP(S) link on the requesting origin to bind
+  the code. Redeem it on that same origin. Old links and links without a
+  matching absolute URL still work but cannot grant an audience on redemption.
+  A new reset or magic link for another origin replaces the previous code.
+
+Passwords and recovery still belong to a shared account. A malicious site
+that obtains a password could sign in directly. If an API requires Google
+sign-in, check `authMethod === 'google'` as well as `aud` and user permissions.
+
+## Versioning
+
+We use SemVer: patch for fixes, minor for backward-compatible features and
+major for breaking changes to the API, configuration or session contract.
 
 ## Server API ##
 
@@ -285,7 +346,7 @@ This endpoint will check if the `magicToken` is correct, and if it is it will re
 
 ### GET `/auth/public-key`
 
-Responds with the server's public key. This is what allows your other services to decrypt the `authToken` and know who the user is and that the data was encrypted by this server.
+Responds with the server's public key for verifying the JWT signature. Token contents are not encrypted.
 
 ```
 {
@@ -298,7 +359,21 @@ Responds with the server's public key. This is what allows your other services t
 
 ### GET `/auth/google?redirectUrl=&redirectParam=jwt`
 
-Redirects to the Google sign in screen. Requires `googleClientId`, `googleSecret`, and `googleRedirectUrl` to be set.
+Redirects to the Google sign in screen. Requires `googleClientId`, `googleClientSecret`, and `googleRedirectUrl` to be set.
+
+Use a top-level navigation or popup. The default flow is cookie-free. State is
+signed and expires in five minutes. Restart any Google login that was already
+in flight when upgrading. Google must return a verified email. Use HTTPS and
+keep callbacks free of open redirects and third-party scripts. Remove the
+session token from the URL before logging or loading other resources.
+
+With `issueAudience: true`, use an HTTPS destination or HTTP loopback (e.g.
+`http://localhost:5173/callback`). The flow adds PKCE and a signed, host-only
+HttpOnly SameSite=Lax cookie (Secure except on an HTTP loopback issuer).
+Start sign-in on the same issuer hostname as `googleRedirectUrl`. Starting
+another login in the same browser replaces the first. `redirectParam` defaults
+to `jwt`; use a letter followed by up to 63 letters, digits, underscores or
+hyphens. The destination must not already contain that parameter.
 
 Accepts a redirectUrl query parameter. This is *not* the same thing as the `googleRedirectUrl` which is not dynamic and must be whitelisted in your Google Console config. This query parameter is where `authentic-server` will redirect the user after all the Google auth is finished and creates an *authentic* JWT. `authentic-server` will redirect the user back to this url and append the JWT for use in the client application.
 
