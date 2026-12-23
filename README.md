@@ -136,17 +136,24 @@ To distinguish frontends that share one issuer:
 3. On each API, verify the signature and expiry and require one string `aud`
    from your own list of trusted frontend origins. Reject missing or wrong
    audiences when enforcing this policy. Users with old tokens will need to
-   sign in again then. **authentic-service 1.0 does not check audiences**;
-   passing it an extra option is not sufficient.
+   sign in again then. Use `authentic-service` 1.1 or newer for the `audience`
+   option. Version 1.0 ignores that option.
 
-A single API can accept multiple frontends. For example, after verifying the
-JWT, an API might check the following **in addition to** its user permissions:
+A single API can accept multiple frontends. For example, to trust only the
+two listed frontends and require a Google sign-in:
 
 ```js
-const allowed = new Set(['https://app.example.com', 'https://admin.example.com'])
-if (isDeveloper(session.email)) allowed.add('http://localhost:5173')
-if (!allowed.has(session.aud)) return denyAccess()
+const verify = require('authentic-service')({
+  server: 'https://auth.example.com',
+  audience: ['https://app.example.com', 'https://admin.example.com'],
+  allowLocalhost: false,
+  authMethod: 'google'
+})
 ```
+
+By default, `authentic-service` 1.1 also accepts localhost and loopback
+development origins when an audience is configured. Set `allowLocalhost: false`
+for production-only access. Still check user permissions in your API.
 
 Use canonical origins (scheme, host and non-default port, without a path or
 trailing slash). Never choose the API's allowlist from request headers.
@@ -167,6 +174,11 @@ With issuance enabled, `authMethod` is one of `google`, `password`, `confirm`,
 Passwords and recovery still belong to a shared account. A malicious site
 that obtains a password could sign in directly. If an API requires Google
 sign-in, check `authMethod === 'google'` as well as `aud` and user permissions.
+
+## Versioning
+
+We use SemVer: patch for fixes, minor for backward-compatible features and
+major for breaking changes to the API, configuration or session contract.
 
 ## Server API ##
 
